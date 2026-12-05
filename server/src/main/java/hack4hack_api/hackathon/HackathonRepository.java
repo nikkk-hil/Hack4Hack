@@ -40,5 +40,21 @@ public class HackathonRepository {
         
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
     }
+
+    public boolean isRegistrationOpen(UUID hackathonId) {
+        Boolean result = jdbc.queryForObject(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM hackathons
+                    WHERE id = :id
+                    AND status = 'REGISTRATION_OPEN'
+                    AND now() >= registration_opens_at
+                    AND now() < registration_closes_at
+                )
+                """,
+                new MapSqlParameterSource("id", hackathonId),
+                Boolean.class);
+        return Boolean.TRUE.equals(result);
+    }
 }
 

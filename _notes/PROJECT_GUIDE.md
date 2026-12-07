@@ -57,7 +57,7 @@ Dependencies point one way: **controller to service to repository**. A controlle
 hack4hack_api
 ├── hackathon/        Hackathon, HackathonStatus, HackathonRepository, HackathonService,
 │                     HackathonController, dto/HackathonResponse, exceptions
-├── team/             Team, TeamStatus, TeamRepository, TeamService, TeamController,
+├── team/             Team, TeamStatus, TeamRepository, TeamService,
 │                     dto/CreateTeamRequest, dto/TeamResponse, exceptions
 └── common/
     ├── exception/    ApiException, ErrorResponse, GlobalExceptionHandler
@@ -246,7 +246,11 @@ Error body: `{ "status", "code", "message", "traceId" }`.
 
 ```mermaid
 flowchart TD
-    A["POST /teams"] --> B{"Claim idempotency key"}
+    A["POST /teams"] --> U{"Active user?"}
+    U -- "no" --> X0["401 UNKNOWN_USER"]
+    U -- "yes" --> K{"Valid key?"}
+    K -- "no" --> XK["400 INVALID_IDEMPOTENCY_KEY"]
+    K -- "yes" --> B{"Claim idempotency key"}
     B -- "owned, same hash" --> R["Replay saved 201"]
     B -- "owned, different hash" --> X1["409 IDEMPOTENCY_KEY_REUSED"]
     B -- "claimed" --> C{"Hackathon exists?"}
@@ -303,11 +307,13 @@ The **request hash** is SHA-256 over the operation, the hackathon id, and the cl
 | Situation | Status | Code |
 |---|---|---|
 | Hackathon doesn't exist | 404 | `HACKATHON_NOT_FOUND` |
+| Caller is missing from users or soft-deleted | 401 | `UNKNOWN_USER` |
 | Not open for registration | 409 | `REGISTRATION_NOT_OPEN` |
 | Not a participant | 403 | `NOT_A_PARTICIPANT` |
 | Already on a team | 409 | `USER_ALREADY_HAS_TEAM` |
 | Team name taken | 409 | `TEAM_NAME_EXISTS` |
 | Key reused for a different request | 409 | `IDEMPOTENCY_KEY_REUSED` |
+| Blank key or key over 255 characters | 400 | `INVALID_IDEMPOTENCY_KEY` |
 | Missing header | 400 | `MISSING_HEADER` |
 | Invalid or unreadable body | 400 | `VALIDATION_FAILED`, `MALFORMED_REQUEST_BODY` |
 
@@ -354,6 +360,7 @@ The **request hash** is SHA-256 over the operation, the hackathon id, and the cl
 | Name check in code | Done in SQL with the same expression as the index | Java's trim and lowercase don't behave exactly like Postgres's | |
 | One team per person | Unique constraint on `(hackathon_id, user_id)` plus a check in code | The check gives a friendly message. Only the constraint is race-proof. | |
 | Idempotency design | Claim the key **inside the same transaction** as the work (`ON CONFLICT DO NOTHING`) | Simple. A crash can't leave a stuck key. | A retry waits while the first is running. A separate-transaction design would answer immediately but needs recovery rules. |
+| Idempotency key validation | Reject blank keys and keys over 255 characters before claiming them. Preserve each accepted key exactly. | Matches the database column and gives callers an actionable 400. | Clients must reuse the exact key. |
 | Saving failures | Not saved | A business failure rolls everything back, so a corrected retry can run | |
 | Request hash | Operation, hackathon id, and cleaned-up body, with length-prefixed fields | Distinguishes a retry from key reuse, and avoids collisions | |
 | Audit log | Written **inside** the transaction. Metadata holds facts as they were then (the team name, the idempotency key). | The log can never disagree with reality, and a team can be renamed later | |
@@ -387,13 +394,13 @@ The **request hash** is SHA-256 over the operation, the hackathon id, and the cl
 
 ## 10. Status
 
-**Built (as of the last working session):** project foundation and migrations; get hackathon by id; the shared error layer; the idempotency repository with five tests; the request hasher; team repository (checks and inserts); audit and outbox repositories; the create-team service (reviewed).
+**Built (as of the last working session):** project foundation, get hackathon by id, the shared error layer, the idempotency repository with five tests, the request hasher, the team repository, and the audit and outbox repositories. All six planned create-team cases have been exercised manually.
 
-**Finishing:** the create-team controller, six manual calls, service tests, the `Idempotency-Key` validation rule (empty or too long), and confirming migration V10 is applied.
+**Finishing:** The participant, existing-membership, and duplicate-name checks in `TeamService.createTeam` now reject the intended cases on code review. The unused local variable can be removed while preserving the hackathon lookup. The shared handler already covers invalid bodies, unreadable JSON, and missing headers. The team controller binds the hackathon ID, both headers, and the JSON body. The body parameter has `@Valid`. The POST method uses the plural `/teams` route and returns HTTP 201 on success. Alice created a team in manual testing. Repeating the request with the same key returned the same body and left one team in the database. A fresh key with the same body returned 409 USER_ALREADY_HAS_TEAM. Reusing the original key with a changed team name returned 409 IDEMPOTENCY_KEY_REUSED. After Bob was added to users, his request without a hackathon registration returned NOT_A_PARTICIPANT. After registering, Bob tried the duplicate name and received TEAM_NAME_EXISTS. The service validates idempotency keys before the claim. Broader service and concurrency tests are pending. Flyway confirmed schema version 10 during the backend tests. The unknown-caller regression test exercises the controller and PostgreSQL with the security filters excluded and verifies 401 UNKNOWN_USER.
 
 **Planned:** join request and accept (the seat-limit race), decline and withdraw, leave and leadership transfer, remove member, invites, finalization, the board, live updates, login, rate limiting, teammate suggestions (AI on top), the 10,000-user seed and load test, CI, the React UI, deployment, and the one-page design doc.
 
-**What I can claim today:** a layered Spring Boot API, consistent error handling, idempotent create-team design, a transactional audit trail, constraint-backed uniqueness.
+**What I can claim today:** a layered Spring Boot API, consistent error handling, manually verified create-team replay, a transactional audit trail, constraint-backed uniqueness.
 
 **What I can't claim yet:** a passed concurrency test, load-test numbers, or reliable real-time delivery.
 
@@ -426,7 +433,7 @@ The **request hash** is SHA-256 over the operation, the hackathon id, and the cl
 ./mvnw test                 # run the tests
 ```
 
-Test data used so far: users Alice (`1111…`), Bob (`2222…`), Carol (`3333…`); hackathon `aaaaaaaa-…` (open) and `bbbbbbbb-…` (closed). Alice and Bob are registered for the open one, and Carol isn't registered for any.
+The manual tests below assume Alice and Bob are registered for hackathon `aaaaaaaa-…` and Carol exists without a registration. When only Alice existed, Bob's request returned 500 because the idempotency claim violated `fk_idempotency_user`. The service now checks for an active caller before claiming or replaying a key.
 
 Manual calls for create-team (use `curl.exe` on Windows, or Postman):
 
@@ -436,8 +443,8 @@ Manual calls for create-team (use `curl.exe` on Windows, or Postman):
 | The same call again | 201, the same body (replay) |
 | Same key `k-001`, a different name | 409 `IDEMPOTENCY_KEY_REUSED` |
 | Alice, a new key | 409 `USER_ALREADY_HAS_TEAM` |
-| Bob, a new key, name `rocket ` | 409 `TEAM_NAME_EXISTS` |
-| Carol, a new key | 403 `NOT_A_PARTICIPANT` |
+| Registered Bob, key from his rolled-back request, name `rocket ` | 409 `TEAM_NAME_EXISTS` |
+| Existing user without a registration (verified with Bob before registering him) | 403 `NOT_A_PARTICIPANT` |
 
 ---
 

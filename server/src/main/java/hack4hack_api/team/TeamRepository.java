@@ -17,6 +17,19 @@ public class TeamRepository {
         this.jdbc = jdbc;
     }
 
+    public boolean isActiveUser(UUID userId) {
+        Boolean result = jdbc.queryForObject(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM users
+                    WHERE id = :userId AND deleted_at IS NULL
+                )
+                """,
+                new MapSqlParameterSource("userId", userId),
+                Boolean.class);
+        return Boolean.TRUE.equals(result);
+    }
+
     public boolean isParticipant(UUID hackathonId, UUID userId) {
         Boolean result = jdbc.queryForObject(
                 """

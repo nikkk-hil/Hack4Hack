@@ -12,6 +12,7 @@ import hack4hack_api.common.audit.AuditRepository;
 import hack4hack_api.common.idempotency.Idempotency;
 import hack4hack_api.common.idempotency.IdempotencyKeyReusedException;
 import hack4hack_api.common.idempotency.IdempotencyRepository;
+import hack4hack_api.common.idempotency.InvalidIdempotencyKeyException;
 import hack4hack_api.common.idempotency.RequestHasher;
 import hack4hack_api.common.outbox.OutboxRepository;
 import hack4hack_api.hackathon.Hackathon;
@@ -50,6 +51,14 @@ public class TeamService {
     public TeamResponse createTeam(UUID userId, UUID hackathonId,
                                    String idempotencyKey, CreateTeamRequest request) {
         
+        if (!teamRepository.isActiveUser(userId)) {
+            throw new UnknownUserException();
+        }
+        if (idempotencyKey == null || idempotencyKey.isBlank()
+                || idempotencyKey.codePointCount(0, idempotencyKey.length()) > 255) {
+            throw new InvalidIdempotencyKeyException();
+        }
+
         String name = request.name().trim();
         String description = request.description() == null ? null : request.description().trim();
         String hash = RequestHasher.forCreateTeam(hackathonId, name, description);
@@ -78,11 +87,11 @@ public class TeamService {
             throw new NotAParticipantException();
 
         // 5. is the user already on a team? (409)
-        if (!teamRepository.isOnTeam(hackathonId, userId))
+        if (teamRepository.isOnTeam(hackathonId, userId))
             throw new UserAlreadyHasTeamException();
 
         // 6. is the team name taken? (409)
-        if (!teamRepository.teamNameExists(hackathonId, name))
+        if (teamRepository.teamNameExists(hackathonId, name))
             throw new TeamNameExistsException();
 
         // 7 + 8. insert the team, then the leader's membership (translate unique violations)
